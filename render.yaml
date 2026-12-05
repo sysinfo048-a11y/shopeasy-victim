@@ -3,8 +3,9 @@ services:
     name: shopeasy-victim
     runtime: python
     plan: free
+    healthCheckPath: /health
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
     envVars:
       - key: ADMIN_TOKEN
         sync: false
@@ -14,3 +15,14 @@ services:
         value: "2"
       - key: DEMO_TRAFFIC
         value: "1"
+      # The shop gets sick on its own; nobody has to press a button anywhere.
+      - key: AUTO_FAULT
+        value: "1"
+      - key: AUTO_FIRST_S
+        value: "45"
+      - key: AUTO_GAP_S
+        value: "90"
+      - key: FAULT_HOLD_S
+        value: "300"
+      - key: ORDER_DB
+        value: /tmp/orders.db

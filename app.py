@@ -12,8 +12,12 @@ Fix:    curl -X POST "http://localhost:8080/admin/reset" -H "X-Admin-Token: demo
 """
 import collections
 import gc
+import html
+import json
 import os
+import pathlib
 import random
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -23,6 +27,7 @@ import uuid
 import psutil
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="ShopEasy")
 
@@ -32,6 +37,15 @@ LEAK_RATE_MB = float(os.getenv("LEAK_RATE_MB", "1"))
 LEAK_INTERVAL_S = 0.5
 DEMO_TRAFFIC = os.getenv("DEMO_TRAFFIC", "1") == "1"
 DEMO_PANEL = os.getenv("DEMO_PANEL", "1") == "1"
+
+# Hands-off demo: the shop gets sick on its own, in a loop, with nobody
+# pressing anything. The dashboard still decides when to fix it.
+AUTO_FAULT = os.getenv("AUTO_FAULT", "1" if os.getenv("RENDER_EXTERNAL_URL") else "0") == "1"
+AUTO_FIRST_S = float(os.getenv("AUTO_FIRST_S", "45"))
+AUTO_GAP_S = float(os.getenv("AUTO_GAP_S", "40"))
+FAULT_HOLD_S = float(os.getenv("FAULT_HOLD_S", "180"))
+AUTO_SLOW_MS = float(os.getenv("AUTO_SLOW_MS", "1200"))
+AUTO_ERROR_RATE = float(os.getenv("AUTO_ERROR_RATE", "0.45"))
 
 started = time.time()
 state = {
@@ -144,12 +158,103 @@ sessions_lock = threading.Lock()
 orders: dict[str, dict] = {}
 orders_lock = threading.Lock()
 
+# Orders are real rows in a real SQLite file, not a dict that dies with the
+# process. Render wipes /tmp on redeploy, so the path is env-tunable; the shop
+# re-creates the table on boot and every order survives a plain restart.
+ORDER_DB = pathlib.Path(os.getenv("ORDER_DB", str(pathlib.Path(__file__).resolve().parent / "orders.db")))
+_db_lock = threading.Lock()
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(ORDER_DB, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_orders() -> None:
+    try:
+        ORDER_DB.parent.mkdir(parents=True, exist_ok=True)
+        with _db() as c:
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS orders (
+                    id TEXT PRIMARY KEY,
+                    name TEXT, email TEXT, address TEXT,
+                    total INTEGER, placed_at TEXT, items_json TEXT
+                )"""
+            )
+    except Exception as e:  # noqa: BLE001
+        log(f"order db unavailable, falling back to memory: {e}")
+
+
+def save_order(o: dict) -> None:
+    orders[o["id"]] = o
+    try:
+        with _db() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO orders VALUES (?,?,?,?,?,?,?)",
+                (
+                    o["id"], o["name"], o["email"], o["address"],
+                    int(o["total"]), o["at"], json.dumps(o["items"]),
+                ),
+            )
+    except Exception as e:  # noqa: BLE001
+        log(f"order persist failed for {o['id']}: {e}")
+
+
+def load_order(oid: str) -> dict | None:
+    o = orders.get(oid)
+    if o:
+        return o
+    try:
+        with _db() as c:
+            row = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    except Exception:  # noqa: BLE001
+        return None
+    if not row:
+        return None
+    o = {
+        "id": row["id"], "name": row["name"], "email": row["email"],
+        "address": row["address"], "total": row["total"], "at": row["placed_at"],
+        "items": [tuple(x) for x in json.loads(row["items_json"])],
+    }
+    orders[oid] = o
+    return o
+
+
+def order_count() -> int:
+    try:
+        with _db() as c:
+            return int(c.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+    except Exception:  # noqa: BLE001
+        return len(orders)
+
+
+init_orders()
+
+
 
 # --------------------------------------------------------------------------- #
 # runtime helpers
 # --------------------------------------------------------------------------- #
 def log(msg: str) -> None:
     logs.append(f"{time.strftime('%H:%M:%S')} {msg}")
+
+
+# --------------------------------------------------------------------------- #
+# catalog: real books crawled from a real storefront, covers served locally
+# --------------------------------------------------------------------------- #
+CATALOG_FILE = pathlib.Path(__file__).resolve().parent / "catalog.json"
+STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+if CATALOG_FILE.exists():
+    try:
+        CATALOG = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+        BY_ID = {p["id"]: p for p in CATALOG}
+        CATEGORIES = ["All"] + sorted({p["cat"] for p in CATALOG})
+        log(f"catalog loaded: {len(CATALOG)} products in {len(CATEGORIES) - 1} categories")
+    except Exception as e:  # noqa: BLE001
+        log(f"catalog load failed, using the built-in twelve: {e}")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 def rss_mb() -> float:
@@ -207,18 +312,90 @@ def leak_loop() -> None:
 
 
 def traffic_loop() -> None:
-    # keeps latency numbers real and the free-tier instance warm
+    # Keeps latency numbers real and the free-tier instance awake. On Render the
+    # inbound URL is the only one that counts as traffic, so ping that when it
+    # exists; locally the loopback keeps the same effect.
     time.sleep(3)
     port = os.getenv("PORT", "8080")
+    target = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+    if target:
+        targets = [f"{target}/health", f"{target}/api/products"]
+    else:
+        targets = [f"http://127.0.0.1:{port}/api/products", f"http://127.0.0.1:{port}/health"]
+    i = 0
     while True:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/products", timeout=10)
+            urllib.request.urlopen(targets[i % len(targets)], timeout=10)
         except Exception:
             pass
+        i += 1
         time.sleep(1.5)
 
 
+def fault_is_active(kind: str) -> bool:
+    if kind == "leak":
+        return bool(state["leak"])
+    if kind == "slow":
+        return state["slow_ms"] > 0
+    return state["error_rate"] > 0
+
+
+def arm_one(kind: str) -> None:
+    if kind == "leak":
+        state["leak"] = True
+        log("auto-fault: memory leak started (allocating, not simulated)")
+    elif kind == "slow":
+        state["slow_ms"] = AUTO_SLOW_MS
+        log(f"auto-fault: {AUTO_SLOW_MS:.0f}ms added to every request path")
+    else:
+        state["error_rate"] = AUTO_ERROR_RATE
+        log(f"auto-fault: {AUTO_ERROR_RATE * 100:.0f}% of requests now return a real 500")
+
+
+def clear_one(kind: str) -> None:
+    if kind == "leak":
+        state["leak"] = False
+        state["chunks"].clear()
+        gc.collect()
+    elif kind == "slow":
+        state["slow_ms"] = 0.0
+    else:
+        state["error_rate"] = 0.0
+
+
+def auto_fault_loop() -> None:
+    """Cycle the three faults with no operator input at all.
+
+    Each fault stays armed until the dashboard's remediation clears it, or
+    until the watchdog gives up after FAULT_HOLD_S. Either way the shop keeps
+    cycling, so a judge can walk up at any minute and see a live incident.
+    """
+    time.sleep(AUTO_FIRST_S)
+    seq = ["leak", "slow", "errors"]
+    i = 0
+    while True:
+        kind = seq[i % len(seq)]
+        i += 1
+        arm_one(kind)
+        t0 = time.time()
+        cleared = False
+        while time.time() - t0 < FAULT_HOLD_S:
+            time.sleep(2)
+            if not fault_is_active(kind):
+                cleared = True
+                log(f"auto-fault: {kind} cleared by remediation")
+                break
+        if not cleared:
+            clear_one(kind)
+            log(f"auto-fault: {kind} held too long, watchdog cleared it")
+        time.sleep(AUTO_GAP_S)
+
+
 threading.Thread(target=leak_loop, daemon=True).start()
+if AUTO_FAULT:
+    threading.Thread(target=auto_fault_loop, daemon=True).start()
+    log("auto-fault loop enabled: the shop will get sick on its own")
+
 if DEMO_TRAFFIC:
     threading.Thread(target=traffic_loop, daemon=True).start()
 log("ShopEasy started")
@@ -356,6 +533,12 @@ nav.links a:hover{color:#111318}
 .art{height:196px;background:linear-gradient(150deg,var(--g1),var(--g2));display:grid;place-items:center;position:relative}
 .art .glyph{font-size:58px;filter:drop-shadow(0 6px 14px rgba(0,0,0,.12))}
 .art .sku{position:absolute;left:12px;bottom:10px;font-size:10.5px;letter-spacing:1.1px;color:rgba(17,19,24,.4);font-weight:700}
+.art.pic{background:#fff}
+.art.pic img{width:100%;height:100%;object-fit:contain;padding:12px 14px}
+.bigart.pic{background:#fff}
+.bigart.pic img{max-width:100%;max-height:100%;object-fit:contain;padding:26px}
+.li .thumb.pic{background:#fff}
+.li .thumb.pic img{width:100%;height:100%;object-fit:contain;padding:4px}
 .off{position:absolute;right:10px;top:10px;background:#fff;border-radius:7px;padding:4px 8px;font-size:11px;font-weight:750;color:#0f8a4d}
 .body{padding:14px 15px 16px}
 .cat{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#9aa1b0;font-weight:700}
@@ -487,10 +670,10 @@ def page(title: str, body: str, count: int = 0, q: str = "") -> str:
     <input name="q" placeholder="Search kettles, lamps, desks…" value="{q}">
   </form>
   <nav class="links">
-    <a href="/">Shop</a>
-    <a href="/category/Furniture">Furniture</a>
-    <a href="/category/Lighting">Lighting</a>
-    <a href="/category/Kitchen">Kitchen</a>
+    <a href="/shop">All books</a>
+    <a href="/category/Mystery">Mystery</a>
+    <a href="/category/Romance">Romance</a>
+    <a href="/track">Track order</a>
   </nav>
   <a class="cartbtn" href="/cart">Cart <span class="badge">{count}</span></a>
 </div></div></header>
@@ -504,6 +687,13 @@ def page(title: str, body: str, count: int = 0, q: str = "") -> str:
 
 
 def art(p: dict, cls: str = "art") -> str:
+    img = p.get("img")
+    if img:
+        return (
+            f'<div class="{cls} pic">'
+            f'<img src="/static/covers/{img}" alt="{html.escape(p["name"])}" loading="lazy">'
+            f'<span class="sku">{p["sku"]}</span></div>'
+        )
     return (
         f'<div class="{cls}" style="--g1:{p["g1"]};--g2:{p["g2"]}">'
         f'<span class="glyph">{p["glyph"]}</span>'
@@ -546,7 +736,7 @@ def grid(items) -> str:
 def chips(active: str) -> str:
     out = []
     for c in CATEGORIES:
-        href = "/" if c == "All" else f"/category/{c}"
+        href = "/" if c == "All" else f"/category/{urllib.parse.quote(c)}"
         cls = "chip on" if c == active else "chip"
         out.append(f'<a class="{cls}" href="{href}">{c}</a>')
     return '<div class="chips">' + "".join(out) + "</div>"
@@ -562,16 +752,53 @@ def home(request: Request):
     try:
         body = f"""<div class="wrap">
   <div class="hero">
-    <span class="pill">Winter drop · up to 30% off</span>
-    <h1>Everyday objects, made properly.</h1>
-    <p>Kitchen, lighting, furniture and desk goods from small workshops.
-       Free delivery over ₹1,499. 30-day returns, no questions.</p>
+    <span class="pill">New season · up to 30% off</span>
+    <h1>Books worth keeping.</h1>
+    <p>{len(CATALOG)} titles across {len(CATEGORIES) - 1} shelves, from mystery and romance
+       to philosophy and travel. Free delivery over ₹1,499. 30-day returns, no questions.</p>
   </div>
   {chips('All')}
-  <div class="sec"><h2>All products</h2><span>{len(CATALOG)} items</span></div>
-  {grid(CATALOG)}
+  <div class="sec"><h2>Featured this week</h2><span>{len(CATALOG)} titles in stock</span></div>
+  {grid(CATALOG[:24])}
+  <div style="padding-bottom:60px"><a class="chip" href="/shop">Browse all {len(CATALOG)} titles &rarr;</a></div>
 </div>"""
         r = HTMLResponse(page("Shop", body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/shop", response_class=HTMLResponse)
+def shop(request: Request, pg: int = 1):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        per = 48
+        pg = max(1, pg)
+        total_pages = max(1, (len(CATALOG) + per - 1) // per)
+        pg = min(pg, total_pages)
+        start = (pg - 1) * per
+        items = CATALOG[start : start + per]
+        prev_link = (
+            f'<a class="chip" href="/shop?pg={pg - 1}">&larr; Previous</a>'
+            if pg > 1
+            else ""
+        )
+        next_link = (
+            f'<a class="chip" href="/shop?pg={pg + 1}">Next &rarr;</a>'
+            if pg < total_pages
+            else ""
+        )
+        body = f"""<div class="wrap">
+  <div class="crumb"><a href="/">Shop</a> / All books</div>
+  {chips('All')}
+  <div class="sec"><h2>All books</h2><span>page {pg} of {total_pages} · {len(CATALOG)} titles</span></div>
+  {grid(items)}
+  <div style="display:flex;gap:10px;padding-bottom:60px">{prev_link}{next_link}</div>
+</div>"""
+        r = HTMLResponse(page("All books", body, cart_count(sess)))
     finally:
         leave(t0)
     if fresh:
@@ -818,7 +1045,7 @@ async def checkout_submit(request: Request):
         ship = 0 if sub >= 1499 else 79
         oid = "SE-" + uuid.uuid4().hex[:6].upper()
         with orders_lock:
-            orders[oid] = {
+            save_order({
                 "id": oid,
                 "name": f.get("name", "Guest"),
                 "email": f.get("email", ""),
@@ -826,7 +1053,7 @@ async def checkout_submit(request: Request):
                 "items": [(l["p"]["name"], l["qty"], l["total"]) for l in lines],
                 "total": sub + ship,
                 "at": time.strftime("%d %b %Y, %H:%M"),
-            }
+            })
         sess["cart"].clear()
         log(f"order placed: {oid} total={sub + ship}")
         r = RedirectResponse(f"/order/{oid}", status_code=303)
@@ -843,7 +1070,7 @@ def order(oid: str, request: Request):
     sid, sess, fresh = session_of(request)
     try:
         with orders_lock:
-            o = orders.get(oid)
+            o = load_order(oid)
         if not o:
             raise HTTPException(status_code=404, detail="order not found")
         rows = "".join(
@@ -869,6 +1096,32 @@ def order(oid: str, request: Request):
     if fresh:
         r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
     return r
+
+
+@app.get("/track", response_class=HTMLResponse)
+def track(oid: str = ""):
+    oid = oid.strip().upper()
+    if oid:
+        o = load_order(oid)
+        if o:
+            return RedirectResponse(f"/order/{o['id']}", status_code=303)
+        body = f"""<div class="wrap"><div class="done">
+  <h1>Order not found</h1>
+  <p>We could not find <b>{html.escape(oid)}</b>. Check the ID in your confirmation email
+     (it looks like <b>SE-1A2B3C</b>) and try again.</p>
+  <a class="chip" href="/track">Try another ID</a>
+</div></div>"""
+        return HTMLResponse(page("Track order", body))
+    body = """<div class="wrap"><div class="done">
+  <h1>Track your order</h1>
+  <p>Enter the order ID from your confirmation email.</p>
+  <form method="get" action="/track" style="display:flex;gap:10px;margin:22px 0 8px">
+    <input name="oid" placeholder="SE-1A2B3C" style="flex:1;padding:14px 16px;border:1px solid #e2e4ea;border-radius:12px;font-size:15px"
+      autocapitalize="characters">
+    <button class="chip" type="submit" style="border:none;cursor:pointer;background:#111318;color:#fff">Track</button>
+  </form>
+</div></div>"""
+    return HTMLResponse(page("Track order", body))
 
 
 # --------------------------------------------------------------------------- #
@@ -919,7 +1172,7 @@ def metrics():
         "slow_ms": state["slow_ms"],
         "error_rate": state["error_rate"],
         "mem_limit_mb": MEM_LIMIT_MB,
-        "orders": len(orders),
+        "orders": order_count(),
         "disk_pct": round(disk_pct(), 1),
         "net_mbps": round(net_mbps(), 3),
     }
