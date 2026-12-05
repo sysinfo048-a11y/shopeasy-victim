@@ -929,9 +929,9 @@ def demo_page() -> str:
   shop&rsquo;s own logs to work out why, asks a person before touching anything, then fixes it and
   proves the fix with fresh numbers.</p>
   <div class="meter">
-    <div class="top"><span>Memory this shop is using right now</span><b>{pct:.0f}%</b></div>
-    <div class="bar{' hot' if hot else ''}"><i style="width:{min(100, max(2, pct)):.0f}%"></i></div>
-    <div class="hint">The shop gets slow above 55%. Sentinel raises the alarm at 75%.</div>
+    <div class="top"><span>Memory this shop is using right now</span><b id="memval">{pct:.0f}%</b></div>
+    <div class="bar{' hot' if hot else ''}" id="membar"><i id="memfill" style="width:{min(100, max(2, pct)):.0f}%"></i></div>
+    <div class="hint" id="memhint">The shop gets slow above 55%. Sentinel raises the alarm at 75%.</div>
   </div>
   <div class="acts">
     <form method="post" action="/demo/leak"><button class="break" type="submit">Start a memory leak</button></form>
@@ -941,7 +941,45 @@ def demo_page() -> str:
   <p class="note">Nothing on this page talks to the dashboard. The shop gets sick on its own, and the
   dashboard finds out by watching it. Keep this tab open next to Sentinel to see the alert appear
   without anyone clicking anything on the monitoring side.</p>
-</div></div>"""
+</div></div>
+<script>
+(function () {{
+  var buf = [], val = document.getElementById('memval'), fill = document.getElementById('memfill'),
+      bar = document.getElementById('membar'), hint = document.getElementById('memhint');
+  if (!val) return;
+  function slope() {{
+    if (buf.length < 3) return null;
+    var t0 = buf[0][0], n = buf.length, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (var i = 0; i < n; i++) {{
+      var x = (buf[i][0] - t0) / 1000, y = buf[i][1];
+      sx += x; sy += y; sxx += x * x; sxy += x * y;
+    }}
+    var d = n * sxx - sx * sx;
+    if (Math.abs(d) < 1e-6) return null;
+    var m = (n * sxy - sx * sy) / d;
+    return m > 0.02 ? m : null;
+  }}
+  function tick() {{
+    fetch('/metrics', {{ cache: 'no-store' }}).then(function (r) {{ return r.json(); }}).then(function (m) {{
+      var p = Math.round(m.mem_pct);
+      buf.push([Date.now(), p]); if (buf.length > 10) buf.shift();
+      val.textContent = p + '%';
+      fill.style.width = Math.min(100, Math.max(2, p)) + '%';
+      bar.className = 'bar' + (p >= 70 ? ' hot' : '');
+      var s = slope();
+      if (m.leak_active && s) {{
+        var eta = Math.max(0, Math.round((100 - p) / s));
+        hint.textContent = 'Leaking. At this speed memory hits 100% in about ' + eta + ' seconds.';
+      }} else if (m.leak_active) {{
+        hint.textContent = 'Leaking. Memory is climbing.';
+      }} else {{
+        hint.textContent = 'The shop gets slow above 55%. Sentinel raises the alarm at 75%.';
+      }}
+    }}).catch(function () {{}});
+  }}
+  setInterval(tick, 1500);
+}})();
+</script>"""
     return page("Store demo", body)
 
 
