@@ -31,6 +31,7 @@ MEM_LIMIT_MB = float(os.getenv("MEM_LIMIT_MB", "512"))
 LEAK_RATE_MB = float(os.getenv("LEAK_RATE_MB", "1"))
 LEAK_INTERVAL_S = 0.5
 DEMO_TRAFFIC = os.getenv("DEMO_TRAFFIC", "1") == "1"
+DEMO_PANEL = os.getenv("DEMO_PANEL", "1") == "1"
 
 started = time.time()
 state = {
@@ -376,6 +377,30 @@ input.f:focus,textarea.f:focus{border-color:#ff6b35;box-shadow:0 0 0 3px rgba(25
 .orderbox{background:#fff;border:1px solid #e8e9ee;border-radius:16px;padding:22px;text-align:left;margin-bottom:26px}
 footer{border-top:1px solid #e8e9ee;padding:28px 0 44px;color:#8b92a1;font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#0f8a4d;margin-right:6px}
+.sickbar{background:#fff4ed;border:1px solid #ffd7c2;color:#8a3410;font-size:13px;padding:10px 14px;border-radius:10px;margin:16px 0 0;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.sickbar b{font-weight:750}
+.sickbar a{color:#c2410c;font-weight:650;text-decoration:underline}
+.demo{max-width:780px;margin:44px auto 90px}
+.demo .pill{display:inline-block;padding:6px 12px;border-radius:999px;background:#f2f3f6;font-size:11.5px;letter-spacing:.7px;text-transform:uppercase;font-weight:700;color:#5b6270}
+.demo h1{font-size:36px;letter-spacing:-1.1px;margin:16px 0 12px;line-height:1.12}
+.demo p.lead{color:#5b6270;font-size:15.5px;line-height:1.7;margin:0 0 28px;max-width:640px}
+.meter{background:#fff;border:1px solid #e8e9ee;border-radius:16px;padding:22px 24px;margin:0 0 22px}
+.meter .top{display:flex;justify-content:space-between;align-items:baseline;font-size:13.5px;color:#5b6270;margin-bottom:11px}
+.meter .top b{color:#111318;font-size:16px;letter-spacing:-.3px}
+.meter .hint{font-size:12.5px;color:#8b92a1;margin-top:10px}
+.bar{height:15px;border-radius:8px;background:#eef0f4;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:8px;background:linear-gradient(90deg,#0f8a4d,#7bc96f);transition:width .4s ease}
+.bar.hot i{background:linear-gradient(90deg,#ff6b35,#c81e1e)}
+.demo .acts{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.demo .acts form{margin:0}
+.demo .acts button{height:50px;border:0;border-radius:12px;font-size:15px;font-weight:680;cursor:pointer;padding:0 28px;font-family:inherit}
+.break{background:#ff6b35;color:#fff}
+.break:hover{background:#f25a22}
+.fix{background:#fff;border:1px solid #e2e4ea!important;color:#111318}
+.fix:hover{background:#f7f8fa}
+.note{margin-top:26px;font-size:13px;color:#7a8191;line-height:1.65;max-width:620px}
+.demo .status{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;margin-top:18px}
+.demo .status .dot{width:8px;height:8px}
 @media(max-width:820px){.two{grid-template-columns:1fr;gap:30px}.hero h1{font-size:29px}.hero{padding:30px 26px}.topbar{gap:12px}nav.links{display:none}}
 """
 
@@ -386,6 +411,22 @@ SEARCH_ICON = (
 
 
 def page(title: str, body: str, count: int = 0, q: str = "") -> str:
+    pct = mem_pct()
+    if state["leak"]:
+        banner = (
+            '<div class="wrap"><div class="sickbar">'
+            "<b>This shop is running out of memory.</b>"
+            f"<span>Pages get slower as it fills up. Memory now {pct:.0f}%.</span>"
+            '<a href="/demo">See the shop&rsquo;s health</a>'
+            "</div></div>"
+        )
+        health = (
+            f'<span style="color:#c2410c;font-weight:650">memory trouble &middot; '
+            f"{pct:.0f}% used</span>"
+        )
+    else:
+        banner = ""
+        health = f'<span><span class="dot"></span>Service healthy &middot; uptime {int(time.time() - started)}s</span>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -405,10 +446,11 @@ def page(title: str, body: str, count: int = 0, q: str = "") -> str:
   </nav>
   <a class="cartbtn" href="/cart">Cart <span class="badge">{count}</span></a>
 </div></div></header>
+{banner}
 {body}
 <div class="wrap"><footer>
-  <span><span class="dot"></span>Service healthy · uptime {int(time.time() - started)}s</span>
-  <span>memory {mem_pct():.0f}% · {state['requests']} requests · ShopEasy demo storefront</span>
+  {health}
+  <span>memory {pct:.0f}% · {state['requests']} requests · <a href="/demo" style="color:#c2410c;font-weight:650">Demo controls</a></span>
 </footer></div>
 </body></html>"""
 
@@ -858,3 +900,84 @@ def reset(x_admin_token: str | None = Header(default=None)):
     gc.collect()
     log(f"RECOVERY: leak stopped, {n} chunks freed, rss={rss_mb():.0f}MB")
     return {"leak": False, "freed_chunks": n, "mem_pct": round(mem_pct(), 1)}
+
+
+# --------------------------------------------------------------------------- #
+# storefront demo controls - the fault starts here, on the shop's own page
+# --------------------------------------------------------------------------- #
+def demo_page() -> str:
+    pct = mem_pct()
+    hot = pct >= 70
+    leak = state["leak"]
+    if leak:
+        status = (
+            '<span class="status" style="color:#c2410c">'
+            '<span class="dot" style="background:#c2410c"></span>'
+            "Leaking right now - memory climbing</span>"
+        )
+    else:
+        status = (
+            '<span class="status" style="color:#0f8a4d">'
+            '<span class="dot"></span>Healthy - no leak running</span>'
+        )
+    body = f"""<div class="wrap"><div class="demo">
+  <span class="pill">Store demo</span>
+  <h1>Break this shop, watch Sentinel fix it.</h1>
+  <p class="lead">This is a real storefront, not a mock-up. Press the button and the shop really
+  starts leaking memory: it keeps taking memory and never gives it back, and every page gets slower
+  as it fills. Sentinel watches this shop every two seconds from outside, spots the climb, reads the
+  shop&rsquo;s own logs to work out why, asks a person before touching anything, then fixes it and
+  proves the fix with fresh numbers.</p>
+  <div class="meter">
+    <div class="top"><span>Memory this shop is using right now</span><b>{pct:.0f}%</b></div>
+    <div class="bar{' hot' if hot else ''}"><i style="width:{min(100, max(2, pct)):.0f}%"></i></div>
+    <div class="hint">The shop gets slow above 55%. Sentinel raises the alarm at 75%.</div>
+  </div>
+  <div class="acts">
+    <form method="post" action="/demo/leak"><button class="break" type="submit">Start a memory leak</button></form>
+    <form method="post" action="/demo/reset"><button class="fix" type="submit">Stop the leak and clean up</button></form>
+  </div>
+  {status}
+  <p class="note">Nothing on this page talks to the dashboard. The shop gets sick on its own, and the
+  dashboard finds out by watching it. Keep this tab open next to Sentinel to see the alert appear
+  without anyone clicking anything on the monitoring side.</p>
+</div></div>"""
+    return page("Store demo", body)
+
+
+def demo_guard() -> None:
+    if not DEMO_PANEL:
+        raise HTTPException(status_code=404, detail="demo panel disabled")
+
+
+@app.get("/demo", response_class=HTMLResponse)
+def demo(request: Request):
+    demo_guard()
+    t0 = enter()
+    r = HTMLResponse(demo_page())
+    leave(t0)
+    return r
+
+
+@app.post("/demo/leak")
+def demo_leak():
+    demo_guard()
+    if not state["leak"]:
+        state["leak"] = True
+        log(
+            f"FAULT INJECTED from the storefront: memory leak started at "
+            f"{LEAK_RATE_MB}MB/{LEAK_INTERVAL_S}s"
+        )
+    return RedirectResponse("/demo", status_code=303)
+
+
+@app.post("/demo/reset")
+def demo_reset():
+    demo_guard()
+    state["leak"] = False
+    n = len(state["chunks"])
+    state["chunks"].clear()
+    state["latencies"].clear()
+    gc.collect()
+    log(f"RECOVERY from the storefront: leak stopped, {n} chunks freed, rss={rss_mb():.0f}MB")
+    return RedirectResponse("/demo", status_code=303)
