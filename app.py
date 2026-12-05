@@ -162,6 +162,36 @@ def degradation_delay() -> float:
     return min(3.0, (p - 55) / 45.0 * 3.0)
 
 
+_net_state = {"t": None, "bytes": 0.0}
+
+
+def disk_pct() -> float:
+    """Disk usage of the deployed working directory, as the platform reports it."""
+    try:
+        return psutil.disk_usage(os.getcwd()).percent
+    except Exception:
+        return 0.0
+
+
+def net_mbps() -> float:
+    """Real interface throughput since the previous /metrics call (bits/s -> Mbps)."""
+    try:
+        io = psutil.net_io_counters()
+    except Exception:
+        return 0.0
+    now = time.time()
+    total = float(io.bytes_sent + io.bytes_recv)
+    if _net_state["t"] is None:
+        _net_state["t"] = now
+        _net_state["bytes"] = total
+        return 0.0
+    dt = max(now - _net_state["t"], 0.001)
+    rate = max(0.0, (total - _net_state["bytes"]) / dt * 8 / 1_000_000)
+    _net_state["t"] = now
+    _net_state["bytes"] = total
+    return rate
+
+
 def leak_loop() -> None:
     while True:
         if state["leak"]:
@@ -798,6 +828,8 @@ def metrics():
         "leak_active": state["leak"],
         "mem_limit_mb": MEM_LIMIT_MB,
         "orders": len(orders),
+        "disk_pct": round(disk_pct(), 1),
+        "net_mbps": round(net_mbps(), 3),
     }
 
 
