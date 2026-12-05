@@ -1,11 +1,13 @@
-"""ShopEasy victim service — a real web app that can really get sick.
+"""ShopEasy — a real storefront that can really get sick.
 
-Metrics are real (psutil), the memory leak is real (bytearrays appended on a
-thread), degradation is real (request handler sleeps longer as memory fills).
-Nothing here is animated for the camera.
+The shop is a genuine multi-page e-commerce app: catalog, product pages, search,
+cart, checkout, order confirmation. The metrics are real (psutil), the memory
+leak is real (bytearrays appended on a thread), and degradation is real (every
+request handler slows down as memory fills). Nothing here is animated for the
+camera.
 
-Run:  uvicorn app:app --port 8080
-Fault:  curl -X POST "http://localhost:8080/admin/leak" -H "X-Admin-Token: demo-token"
+Run:    uvicorn app:app --port 8080
+Fault:  curl -X POST "http://localhost:8080/admin/leak"  -H "X-Admin-Token: demo-token"
 Fix:    curl -X POST "http://localhost:8080/admin/reset" -H "X-Admin-Token: demo-token"
 """
 import collections
@@ -14,11 +16,13 @@ import os
 import random
 import threading
 import time
+import urllib.parse
 import urllib.request
+import uuid
 
 import psutil
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 app = FastAPI(title="ShopEasy")
 
@@ -38,7 +42,107 @@ state = {
 }
 logs = collections.deque(maxlen=400)
 
+# --------------------------------------------------------------------------- #
+# catalog
+# --------------------------------------------------------------------------- #
+CATALOG = [
+    {
+        "id": 1, "sku": "KE-1701", "name": "Aero Kettle", "cat": "Kitchen",
+        "tagline": "1.7L brushed stainless, 5-minute boil",
+        "price": 2499, "mrp": 3299, "rating": 4.6, "reviews": 1284, "stock": 14,
+        "glyph": "☕", "g1": "#e8f0ff", "g2": "#c7d8f5",
+        "points": ["Brushed 304 stainless body", "Auto shut-off at rolling boil", "Cordless 360° base"],
+    },
+    {
+        "id": 2, "sku": "FR-2204", "name": "Loop Chair", "cat": "Furniture",
+        "tagline": "Solid oak frame, linen seat",
+        "price": 8999, "mrp": 11500, "rating": 4.4, "reviews": 312, "stock": 6,
+        "glyph": "🪑", "g1": "#f6efe3", "g2": "#e3d3ba",
+        "points": ["Kiln-dried oak, mortise joints", "Removable linen cover", "Seat height 45cm"],
+    },
+    {
+        "id": 3, "sku": "LT-3310", "name": "Nimbus Lamp", "cat": "Lighting",
+        "tagline": "Warm dimmable glow, touch base",
+        "price": 3299, "mrp": 4199, "rating": 4.7, "reviews": 908, "stock": 21,
+        "glyph": "💡", "g1": "#fff6e0", "g2": "#ffe0a8",
+        "points": ["2700K warm white, 5 steps", "Touch dimmer on base", "USB-C powered"],
+    },
+    {
+        "id": 4, "sku": "ST-1102", "name": "Field Notebook", "cat": "Stationery",
+        "tagline": "A5, 120gsm dot grid, lay-flat",
+        "price": 499, "mrp": 699, "rating": 4.8, "reviews": 2451, "stock": 63,
+        "glyph": "📓", "g1": "#eef1f6", "g2": "#d5dbe6",
+        "points": ["120gsm bleed-proof paper", "192 numbered pages", "Elastic closure band"],
+    },
+    {
+        "id": 5, "sku": "KE-1708", "name": "Stoneware Mug Set", "cat": "Kitchen",
+        "tagline": "Set of 4, matte glaze, 300ml",
+        "price": 1299, "mrp": 1799, "rating": 4.5, "reviews": 674, "stock": 32,
+        "glyph": "🍵", "g1": "#f0f4f1", "g2": "#d3e0d6",
+        "points": ["Reactive matte glaze", "Dishwasher safe", "Microwave safe"],
+    },
+    {
+        "id": 6, "sku": "HM-4401", "name": "Linen Throw", "cat": "Home",
+        "tagline": "Stonewashed linen, 130×170cm",
+        "price": 2199, "mrp": 2899, "rating": 4.3, "reviews": 189, "stock": 11,
+        "glyph": "🧣", "g1": "#f4f0ee", "g2": "#e2d8d2",
+        "points": ["100% European flax", "Stonewashed, softens with use", "Machine wash cold"],
+    },
+    {
+        "id": 7, "sku": "FR-2211", "name": "Walnut Desk", "cat": "Furniture",
+        "tagline": "1.4m solid walnut, cable channel",
+        "price": 15999, "mrp": 19999, "rating": 4.9, "reviews": 96, "stock": 3,
+        "glyph": "🪵", "g1": "#f0e6da", "g2": "#d8c0a4",
+        "points": ["Solid American walnut top", "Hidden cable channel", "Steel hairpin legs"],
+    },
+    {
+        "id": 8, "sku": "LT-3322", "name": "Arc Floor Lamp", "cat": "Lighting",
+        "tagline": "Powder-coated steel, 1.8m reach",
+        "price": 6499, "mrp": 7999, "rating": 4.2, "reviews": 143, "stock": 8,
+        "glyph": "🕯️", "g1": "#eef0f5", "g2": "#d2d7e2",
+        "points": ["Articulated arc arm", "E27 socket, bulb included", "Weighted marble base"],
+    },
+    {
+        "id": 9, "sku": "ST-1115", "name": "Studio Fountain Pen", "cat": "Stationery",
+        "tagline": "Brass body, medium nib, converter",
+        "price": 1899, "mrp": 2499, "rating": 4.6, "reviews": 421, "stock": 17,
+        "glyph": "🖋️", "g1": "#e9edf4", "g2": "#ccd6e4",
+        "points": ["Solid brass barrel", "German medium nib", "Refillable converter"],
+    },
+    {
+        "id": 10, "sku": "KE-1712", "name": "Cast Iron Skillet", "cat": "Kitchen",
+        "tagline": "26cm pre-seasoned, oven safe",
+        "price": 2799, "mrp": 3499, "rating": 4.7, "reviews": 1102, "stock": 25,
+        "glyph": "🍳", "g1": "#eceef1", "g2": "#cfd5dc",
+        "points": ["Pre-seasoned surface", "Oven safe to 260°C", "Cast handle, no rivets"],
+    },
+    {
+        "id": 11, "sku": "HM-4410", "name": "Wool Cushion", "cat": "Home",
+        "tagline": "45×45cm, hand-woven wool",
+        "price": 999, "mrp": 1399, "rating": 4.1, "reviews": 267, "stock": 44,
+        "glyph": "🧶", "g1": "#f6f1ea", "g2": "#e6d5c4",
+        "points": ["Hand-woven wool face", "Hidden zip closure", "Feather inner included"],
+    },
+    {
+        "id": 12, "sku": "FR-2230", "name": "Oak Wall Shelf", "cat": "Furniture",
+        "tagline": "90cm floating, hidden bracket",
+        "price": 4299, "mrp": 5499, "rating": 4.4, "reviews": 208, "stock": 9,
+        "glyph": "🗄️", "g1": "#f2ecdf", "g2": "#ddcdb1",
+        "points": ["Solid oak, 22mm thick", "Concealed steel bracket", "Holds 20kg"],
+    },
+]
+BY_ID = {p["id"]: p for p in CATALOG}
+CATEGORIES = ["All", "Kitchen", "Furniture", "Lighting", "Stationery", "Home"]
 
+sessions: dict[str, dict] = {}
+sessions_lock = threading.Lock()
+orders: dict[str, dict] = {}
+orders_lock = threading.Lock()
+
+
+# --------------------------------------------------------------------------- #
+# runtime helpers
+# --------------------------------------------------------------------------- #
 def log(msg: str) -> None:
     logs.append(f"{time.strftime('%H:%M:%S')} {msg}")
 
@@ -70,9 +174,10 @@ def leak_loop() -> None:
 def traffic_loop() -> None:
     # keeps latency numbers real and the free-tier instance warm
     time.sleep(3)
+    port = os.getenv("PORT", "8080")
     while True:
         try:
-            urllib.request.urlopen("http://127.0.0.1:" + os.getenv("PORT", "8080") + "/api/products", timeout=10)
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/products", timeout=10)
         except Exception:
             pass
         time.sleep(1.5)
@@ -89,31 +194,566 @@ def require_admin(token: str | None) -> None:
         raise HTTPException(status_code=403, detail="bad admin token")
 
 
-@app.get("/", response_class=HTMLResponse)
-def home():
-    products = [
-        ("Aero Kettle", "1.7L stainless, 5-min boil", 2499),
-        ("Loop Chair", "oak frame, linen seat", 8999),
-        ("Nimbus Lamp", "warm dimmable, touch base", 3299),
-        ("Field Notebook", "A5, 120gsm, dot grid", 499),
-    ]
-    cards = "".join(
-        f'<div class="card"><h3>{n}</h3><p>{d}</p><span>Rs {p}</span></div>' for n, d, p in products
-    )
-    return f"""<!doctype html><html><head><meta charset="utf-8"><title>ShopEasy</title>
-<style>
-body{{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;margin:0;padding:40px}}
-h1{{font-weight:600}} .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:24px}}
-.card{{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px}}
-.card h3{{margin:0 0 6px}} .card p{{color:#8b949e;margin:0 0 12px;font-size:14px}}
-.card span{{color:#3fb950;font-weight:600}} footer{{margin-top:32px;color:#8b949e;font-size:13px}}
-</style></head><body>
-<h1>ShopEasy</h1><p style="color:#8b949e">Small store, real servers.</p>
-<div class="grid">{cards}</div>
-<footer>uptime {int(time.time()-started)}s · memory {mem_pct():.0f}%</footer>
+def enter() -> float:
+    """Every page is served through here, so latency is measured, not invented."""
+    t0 = time.perf_counter()
+    state["requests"] += 1
+    time.sleep(degradation_delay() + random.uniform(0, 0.05))
+    return t0
+
+
+def leave(t0: float) -> None:
+    state["latencies"].append((time.perf_counter() - t0) * 1000)
+
+
+def session_of(request: Request):
+    """Returns (sid, session, must_set_cookie)."""
+    sid = request.cookies.get("sid")
+    with sessions_lock:
+        if sid and sid in sessions:
+            return sid, sessions[sid], False
+        sid = uuid.uuid4().hex[:16]
+        sessions[sid] = {"cart": {}}
+        return sid, sessions[sid], True
+
+
+def cart_count(sess: dict) -> int:
+    return sum(sess["cart"].values())
+
+
+def money(v: int) -> str:
+    return f"₹{v:,}"
+
+
+def cart_lines(sess: dict):
+    lines = []
+    for pid, qty in sess["cart"].items():
+        p = BY_ID.get(pid)
+        if p:
+            lines.append({"p": p, "qty": qty, "total": p["price"] * qty})
+    return lines
+
+
+def cart_total(lines) -> int:
+    return sum(l["total"] for l in lines)
+
+
+# --------------------------------------------------------------------------- #
+# markup
+# --------------------------------------------------------------------------- #
+CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#fbfbfc;color:#111318;font-family:Inter,-apple-system,'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+header.top{position:sticky;top:0;z-index:20;background:rgba(251,251,252,.86);backdrop-filter:blur(14px);border-bottom:1px solid #e8e9ee}
+.topbar{display:flex;align-items:center;gap:22px;height:68px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:750;font-size:19px;letter-spacing:-.4px}
+.mark{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,#ff6b35,#ff9f1c);display:grid;place-items:center;color:#fff;font-size:14px;font-weight:800}
+.search{flex:1;max-width:440px;position:relative}
+.search input{width:100%;height:40px;border:1px solid #e2e4ea;background:#fff;border-radius:10px;padding:0 14px 0 38px;font-size:14px;outline:none;color:#111318}
+.search input:focus{border-color:#ff6b35;box-shadow:0 0 0 3px rgba(255,107,53,.12)}
+.search svg{position:absolute;left:12px;top:11px;opacity:.45}
+nav.links{display:flex;gap:20px;font-size:14px;color:#5b6270;margin-left:auto}
+nav.links a:hover{color:#111318}
+.cartbtn{display:flex;align-items:center;gap:8px;height:40px;padding:0 14px;border-radius:10px;background:#111318;color:#fff;font-size:14px;font-weight:600}
+.cartbtn:hover{background:#23262e}
+.badge{min-width:20px;height:20px;border-radius:10px;background:#ff6b35;display:grid;place-items:center;font-size:11px;font-weight:700;padding:0 5px}
+.hero{margin:34px 0 26px;border-radius:20px;padding:44px 44px 40px;background:linear-gradient(115deg,#111318 0%,#1d2130 55%,#2a2140 100%);color:#fff;position:relative;overflow:hidden}
+.hero:after{content:"";position:absolute;right:-80px;top:-80px;width:340px;height:340px;border-radius:50%;background:radial-gradient(circle,rgba(255,107,53,.5),transparent 65%)}
+.hero h1{margin:0 0 10px;font-size:38px;letter-spacing:-1.2px;line-height:1.1;font-weight:760;max-width:620px}
+.hero p{margin:0;color:#a9b0c0;font-size:15px;max-width:480px;line-height:1.6}
+.hero .pill{display:inline-block;margin-bottom:18px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.1);font-size:12px;letter-spacing:.6px;text-transform:uppercase;font-weight:650}
+.chips{display:flex;gap:9px;flex-wrap:wrap;margin:0 0 26px}
+.chip{padding:8px 16px;border-radius:999px;border:1px solid #e2e4ea;background:#fff;font-size:13.5px;color:#414855;font-weight:550}
+.chip:hover{border-color:#c9ccd6}
+.chip.on{background:#111318;color:#fff;border-color:#111318}
+.sec{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 18px}
+.sec h2{margin:0;font-size:22px;letter-spacing:-.5px}
+.sec span{color:#7a8191;font-size:13.5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(246px,1fr));gap:20px;padding-bottom:60px}
+.card{background:#fff;border:1px solid #e8e9ee;border-radius:16px;overflow:hidden;transition:transform .18s ease,box-shadow .18s ease}
+.card:hover{transform:translateY(-3px);box-shadow:0 14px 34px rgba(17,19,24,.09)}
+.art{height:196px;background:linear-gradient(150deg,var(--g1),var(--g2));display:grid;place-items:center;position:relative}
+.art .glyph{font-size:58px;filter:drop-shadow(0 6px 14px rgba(0,0,0,.12))}
+.art .sku{position:absolute;left:12px;bottom:10px;font-size:10.5px;letter-spacing:1.1px;color:rgba(17,19,24,.4);font-weight:700}
+.off{position:absolute;right:10px;top:10px;background:#fff;border-radius:7px;padding:4px 8px;font-size:11px;font-weight:750;color:#0f8a4d}
+.body{padding:14px 15px 16px}
+.cat{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#9aa1b0;font-weight:700}
+.name{margin:5px 0 3px;font-size:15.5px;font-weight:650;letter-spacing:-.2px}
+.tagl{color:#7a8191;font-size:12.5px;line-height:1.45;min-height:34px}
+.price{margin-top:10px;display:flex;align-items:baseline;gap:8px}
+.price b{font-size:16.5px;letter-spacing:-.3px}
+.price s{color:#a4aab6;font-size:12.5px}
+.rate{margin-top:8px;font-size:12px;color:#7a8191;display:flex;align-items:center;gap:6px}
+.stars{color:#f5a524;letter-spacing:-1px}
+.add{margin-top:12px;width:100%;height:38px;border:0;border-radius:10px;background:#f2f3f6;color:#111318;font-size:13.5px;font-weight:650;cursor:pointer;transition:background .15s}
+.add:hover{background:#111318;color:#fff}
+.add:disabled{background:#f6f7f9;color:#b6bcc8;cursor:not-allowed}
+.two{display:grid;grid-template-columns:1.05fr .95fr;gap:52px;padding:34px 0 70px}
+.bigart{height:430px;border-radius:22px;background:linear-gradient(150deg,var(--g1),var(--g2));display:grid;place-items:center;position:relative}
+.bigart .glyph{font-size:150px;filter:drop-shadow(0 16px 30px rgba(0,0,0,.14))}
+.bigart .sku{position:absolute;left:18px;bottom:16px;font-size:11px;letter-spacing:1.4px;font-weight:700;color:rgba(17,19,24,.42)}
+.crumb{font-size:12.5px;color:#8b92a1;margin:0 0 18px}
+.crumb a:hover{color:#111318}
+h1.pname{font-size:31px;letter-spacing:-.9px;margin:0 0 8px;font-weight:740}
+.psub{color:#6b7280;font-size:14.5px;margin:0 0 16px}
+.pprice{display:flex;align-items:baseline;gap:12px;margin:0 0 6px}
+.pprice b{font-size:29px;letter-spacing:-1px}
+.pprice s{color:#a4aab6;font-size:15px}
+.pprice em{font-style:normal;color:#0f8a4d;font-weight:700;font-size:13.5px}
+.stockline{font-size:13px;margin:12px 0 22px;color:#0f8a4d;font-weight:600}
+.stockline.low{color:#c2410c}
+ul.points{margin:0 0 26px;padding:0;list-style:none}
+ul.points li{position:relative;padding-left:22px;margin-bottom:9px;font-size:14px;color:#3d4350}
+ul.points li:before{content:"";position:absolute;left:0;top:7px;width:7px;height:7px;border-radius:50%;background:#ff6b35}
+.qty{display:flex;align-items:center;gap:0;border:1px solid #e2e4ea;border-radius:10px;overflow:hidden;width:fit-content}
+.qty button{width:38px;height:42px;border:0;background:#fff;font-size:17px;cursor:pointer;color:#414855}
+.qty button:hover{background:#f4f5f8}
+.qty span{width:44px;text-align:center;font-size:14.5px;font-weight:650}
+.buy{display:flex;gap:12px;margin:20px 0 0}
+.buy button{height:50px;border-radius:12px;border:0;font-size:15px;font-weight:680;cursor:pointer;padding:0 30px}
+.primary{background:#ff6b35;color:#fff;flex:1}
+.primary:hover{background:#f25a22}
+.ghost{background:#fff;border:1px solid #e2e4ea!important;color:#111318}
+.ghost:hover{background:#f7f8fa}
+.trust{display:flex;gap:26px;margin-top:28px;padding-top:24px;border-top:1px solid #eceef3;font-size:12.5px;color:#7a8191}
+.trust b{display:block;color:#111318;font-size:13px;margin-bottom:2px}
+.tbl{width:100%;border-collapse:collapse}
+.tbl th{text-align:left;font-size:11.5px;letter-spacing:1px;text-transform:uppercase;color:#9aa1b0;padding:0 0 12px;font-weight:700}
+.tbl td{padding:16px 0;border-top:1px solid #eceef3;vertical-align:middle;font-size:14px}
+.li{display:flex;align-items:center;gap:14px}
+.li .thumb{width:64px;height:64px;border-radius:12px;background:linear-gradient(150deg,var(--g1),var(--g2));display:grid;place-items:center;font-size:26px;flex:none}
+.li b{display:block;font-weight:640}
+.li small{color:#8b92a1;font-size:12px}
+.rm{border:0;background:none;color:#b0b6c2;cursor:pointer;font-size:13px;padding:6px}
+.rm:hover{color:#d33}
+.sum{background:#fff;border:1px solid #e8e9ee;border-radius:16px;padding:24px;height:fit-content}
+.sum h3{margin:0 0 16px;font-size:16px}
+.row{display:flex;justify-content:space-between;font-size:14px;color:#5b6270;margin-bottom:11px}
+.row.tot{border-top:1px solid #eceef3;padding-top:14px;margin-top:6px;font-size:17px;color:#111318;font-weight:700}
+.empty{text-align:center;padding:90px 0;color:#8b92a1}
+.empty div{font-size:52px;margin-bottom:14px;opacity:.5}
+.fields{display:grid;gap:14px;margin:0 0 20px}
+label{font-size:12.5px;font-weight:650;color:#414855;display:block;margin-bottom:6px}
+input.f,textarea.f{width:100%;height:44px;border:1px solid #e2e4ea;border-radius:10px;padding:0 13px;font-size:14px;font-family:inherit;outline:none;background:#fff;color:#111318}
+textarea.f{height:78px;padding:11px 13px;resize:vertical}
+input.f:focus,textarea.f:focus{border-color:#ff6b35;box-shadow:0 0 0 3px rgba(255,107,53,.12)}
+.done{max-width:560px;margin:70px auto 90px;text-align:center}
+.tick{width:76px;height:76px;border-radius:50%;background:#e8f8ef;color:#0f8a4d;display:grid;place-items:center;font-size:36px;margin:0 auto 22px}
+.done h1{font-size:29px;letter-spacing:-.8px;margin:0 0 10px}
+.done p{color:#6b7280;font-size:14.5px;line-height:1.6;margin:0 0 24px}
+.orderbox{background:#fff;border:1px solid #e8e9ee;border-radius:16px;padding:22px;text-align:left;margin-bottom:26px}
+footer{border-top:1px solid #e8e9ee;padding:28px 0 44px;color:#8b92a1;font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#0f8a4d;margin-right:6px}
+@media(max-width:820px){.two{grid-template-columns:1fr;gap:30px}.hero h1{font-size:29px}.hero{padding:30px 26px}.topbar{gap:12px}nav.links{display:none}}
+"""
+
+SEARCH_ICON = (
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#111318" '
+    'stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'
+)
+
+
+def page(title: str, body: str, count: int = 0, q: str = "") -> str:
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · ShopEasy</title>
+<style>{CSS}</style></head><body>
+<header class="top"><div class="wrap"><div class="topbar">
+  <a class="brand" href="/"><span class="mark">S</span>ShopEasy</a>
+  <form class="search" action="/search" method="get">
+    {SEARCH_ICON}
+    <input name="q" placeholder="Search kettles, lamps, desks…" value="{q}">
+  </form>
+  <nav class="links">
+    <a href="/">Shop</a>
+    <a href="/category/Furniture">Furniture</a>
+    <a href="/category/Lighting">Lighting</a>
+    <a href="/category/Kitchen">Kitchen</a>
+  </nav>
+  <a class="cartbtn" href="/cart">Cart <span class="badge">{count}</span></a>
+</div></div></header>
+{body}
+<div class="wrap"><footer>
+  <span><span class="dot"></span>Service healthy · uptime {int(time.time() - started)}s</span>
+  <span>memory {mem_pct():.0f}% · {state['requests']} requests · ShopEasy demo storefront</span>
+</footer></div>
 </body></html>"""
 
 
+def art(p: dict, cls: str = "art") -> str:
+    return (
+        f'<div class="{cls}" style="--g1:{p["g1"]};--g2:{p["g2"]}">'
+        f'<span class="glyph">{p["glyph"]}</span>'
+        f'<span class="sku">{p["sku"]}</span></div>'
+    )
+
+
+def stars(r: float) -> str:
+    full = int(round(r))
+    return "★" * full + "☆" * (5 - full)
+
+
+def card(p: dict) -> str:
+    off = round((1 - p["price"] / p["mrp"]) * 100)
+    stock = "" if p["stock"] > 5 else f'<div class="stockline low">Only {p["stock"]} left</div>'
+    return f"""<div class="card">
+  <a href="/product/{p['id']}">{art(p)}
+    <div class="off">-{off}%</div></a>
+  <div class="body">
+    <div class="cat">{p['cat']}</div>
+    <a href="/product/{p['id']}"><div class="name">{p['name']}</div>
+    <div class="tagl">{p['tagline']}</div></a>
+    <div class="price"><b>{money(p['price'])}</b><s>{money(p['mrp'])}</s></div>
+    <div class="rate"><span class="stars">{stars(p['rating'])}</span>{p['rating']} · {p['reviews']:,}</div>
+    {stock}
+    <form action="/cart/add" method="post">
+      <input type="hidden" name="pid" value="{p['id']}">
+      <button class="add" {'disabled' if p['stock'] == 0 else ''}>Add to cart</button>
+    </form>
+  </div>
+</div>"""
+
+
+def grid(items) -> str:
+    if not items:
+        return '<div class="empty"><div>🔍</div>No products matched. Try another search.</div>'
+    return '<div class="grid">' + "".join(card(p) for p in items) + "</div>"
+
+
+def chips(active: str) -> str:
+    out = []
+    for c in CATEGORIES:
+        href = "/" if c == "All" else f"/category/{c}"
+        cls = "chip on" if c == active else "chip"
+        out.append(f'<a class="{cls}" href="{href}">{c}</a>')
+    return '<div class="chips">' + "".join(out) + "</div>"
+
+
+# --------------------------------------------------------------------------- #
+# storefront
+# --------------------------------------------------------------------------- #
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        body = f"""<div class="wrap">
+  <div class="hero">
+    <span class="pill">Winter drop · up to 30% off</span>
+    <h1>Everyday objects, made properly.</h1>
+    <p>Kitchen, lighting, furniture and desk goods from small workshops.
+       Free delivery over ₹1,499. 30-day returns, no questions.</p>
+  </div>
+  {chips('All')}
+  <div class="sec"><h2>All products</h2><span>{len(CATALOG)} items</span></div>
+  {grid(CATALOG)}
+</div>"""
+        r = HTMLResponse(page("Shop", body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/category/{cat}", response_class=HTMLResponse)
+def category(cat: str, request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        items = [p for p in CATALOG if p["cat"].lower() == cat.lower()]
+        body = f"""<div class="wrap">
+  <div class="crumb"><a href="/">Shop</a> / {cat}</div>
+  {chips(cat)}
+  <div class="sec"><h2>{cat}</h2><span>{len(items)} items</span></div>
+  {grid(items)}
+</div>"""
+        r = HTMLResponse(page(cat, body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/search", response_class=HTMLResponse)
+def search(request: Request, q: str = ""):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        term = q.strip().lower()
+        items = [
+            p for p in CATALOG
+            if not term or term in p["name"].lower() or term in p["tagline"].lower()
+            or term in p["cat"].lower()
+        ]
+        body = f"""<div class="wrap">
+  <div class="crumb"><a href="/">Shop</a> / Search</div>
+  <div class="sec"><h2>{'“' + q + '”' if q else 'Everything in stock'}</h2>
+    <span>{len(items)} result{'s' if len(items) != 1 else ''}</span></div>
+  {grid(items)}
+</div>"""
+        r = HTMLResponse(page("Search", body, cart_count(sess), q))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/product/{pid}", response_class=HTMLResponse)
+def product(pid: int, request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        p = BY_ID.get(pid)
+        if not p:
+            raise HTTPException(status_code=404, detail="no such product")
+        off = round((1 - p["price"] / p["mrp"]) * 100)
+        stock_cls = "stockline" if p["stock"] > 5 else "stockline low"
+        stock_txt = f"In stock · {p['stock']} available" if p["stock"] > 5 else f"Hurry — only {p['stock']} left"
+        points = "".join(f"<li>{x}</li>" for x in p["points"])
+        body = f"""<div class="wrap">
+  <div class="two">
+    <div>{art(p, 'bigart')}</div>
+    <div>
+      <div class="crumb"><a href="/">Shop</a> / <a href="/category/{p['cat']}">{p['cat']}</a> / {p['name']}</div>
+      <div class="cat">{p['cat']}</div>
+      <h1 class="pname">{p['name']}</h1>
+      <p class="psub">{p['tagline']}</p>
+      <div class="rate"><span class="stars">{stars(p['rating'])}</span> {p['rating']} · {p['reviews']:,} reviews</div>
+      <div class="pprice" style="margin-top:14px"><b>{money(p['price'])}</b>
+        <s>{money(p['mrp'])}</s><em>{off}% off</em></div>
+      <div class="{stock_cls}">{stock_txt}</div>
+      <ul class="points">{points}</ul>
+      <form action="/cart/add" method="post">
+        <input type="hidden" name="pid" value="{p['id']}">
+        <div class="qty"><span style="padding-left:14px;font-size:13px;color:#5b6270">Qty</span>
+          <select name="qty" style="height:42px;border:0;background:#fff;padding:0 12px;font-size:14px;font-weight:650;color:#111318;outline:none;cursor:pointer">
+            <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+          </select></div>
+        <div class="buy">
+          <button class="primary" {'disabled' if p['stock'] == 0 else ''}>Add to cart</button>
+          <button class="ghost" formaction="/cart" formmethod="get">View cart</button>
+        </div>
+      </form>
+      <div class="trust">
+        <div><b>Free delivery</b>over ₹1,499</div>
+        <div><b>30-day returns</b>no questions asked</div>
+        <div><b>2-year warranty</b>on all hardware</div>
+      </div>
+    </div>
+  </div>
+</div>"""
+        r = HTMLResponse(page(p["name"], body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/cart", response_class=HTMLResponse)
+def cart(request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        lines = cart_lines(sess)
+        sub = cart_total(lines)
+        ship = 0 if sub >= 1499 or sub == 0 else 79
+        if not lines:
+            inner = """<div class="empty"><div>🛒</div>
+              <p>Your cart is empty.</p>
+              <a class="chip" href="/">Browse the shop</a></div>"""
+            body = f'<div class="wrap"><div class="sec" style="margin-top:34px"><h2>Cart</h2></div>{inner}</div>'
+        else:
+            rows = "".join(
+                f"""<tr><td><div class="li">{art(l['p'], 'thumb')}
+                  <div><b>{l['p']['name']}</b><small>{l['p']['sku']} · {l['p']['cat']}</small></div>
+                </div></td>
+                <td>{money(l['p']['price'])}</td>
+                <td>× {l['qty']}</td>
+                <td style="text-align:right">{money(l['total'])}</td>
+                <td style="text-align:right">
+                  <form action="/cart/remove" method="post">
+                    <input type="hidden" name="pid" value="{l['p']['id']}">
+                    <button class="rm">Remove</button>
+                  </form>
+                </td></tr>"""
+                for l in lines
+            )
+            body = f"""<div class="wrap"><div class="sec" style="margin-top:34px">
+  <h2>Your cart</h2><span>{cart_count(sess)} item{'s' if cart_count(sess) != 1 else ''}</span></div>
+<div class="two" style="grid-template-columns:1.6fr .7fr;padding-top:0">
+  <table class="tbl"><thead><tr><th>Item</th><th>Price</th><th>Qty</th>
+    <th style="text-align:right">Total</th><th></th></tr></thead><tbody>{rows}</tbody></table>
+  <div class="sum">
+    <h3>Order summary</h3>
+    <div class="row"><span>Subtotal</span><span>{money(sub)}</span></div>
+    <div class="row"><span>Delivery</span><span>{'Free' if ship == 0 else money(ship)}</span></div>
+    <div class="row tot"><span>Total</span><span>{money(sub + ship)}</span></div>
+    <a href="/checkout"><button class="primary" style="width:100%;margin-top:18px">Checkout</button></a>
+  </div>
+</div></div>"""
+        r = HTMLResponse(page("Cart", body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/checkout", response_class=HTMLResponse)
+def checkout(request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        lines = cart_lines(sess)
+        sub = cart_total(lines)
+        if not lines:
+            r = RedirectResponse("/cart", status_code=303)
+            return r
+        ship = 0 if sub >= 1499 else 79
+        body = f"""<div class="wrap"><div class="sec" style="margin-top:34px">
+  <h2>Checkout</h2><span>Secure · demo store, no card charged</span></div>
+<div class="two" style="grid-template-columns:1.3fr .8fr;padding-top:0">
+  <form action="/checkout" method="post">
+    <div class="fields">
+      <div><label>Full name</label><input class="f" name="name" required value="Demo Shopper"></div>
+      <div><label>Email</label><input class="f" name="email" type="email" required value="demo@shopeasy.dev"></div>
+      <div><label>Delivery address</label><textarea class="f" name="address" required>12 MG Road, Bengaluru 560001</textarea></div>
+      <div><label>Payment</label><input class="f" value="Cash on delivery (demo)" disabled></div>
+    </div>
+    <button class="primary" style="width:100%">Place order · {money(sub + ship)}</button>
+  </form>
+  <div class="sum">
+    <h3>{cart_count(sess)} item{'s' if cart_count(sess) != 1 else ''}</h3>
+    {"".join(f'<div class="row"><span>{l["p"]["name"]} × {l["qty"]}</span><span>{money(l["total"])}</span></div>' for l in lines)}
+    <div class="row"><span>Delivery</span><span>{'Free' if ship == 0 else money(ship)}</span></div>
+    <div class="row tot"><span>Total</span><span>{money(sub + ship)}</span></div>
+  </div>
+</div></div>"""
+        r = HTMLResponse(page("Checkout", body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+async def form_body(request: Request) -> dict:
+    raw = (await request.body()).decode("utf-8", "replace")
+    return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+
+@app.post("/cart/add")
+async def cart_add(request: Request):
+    t0 = enter()
+    try:
+        f = await form_body(request)
+        pid = int(f.get("pid", "0"))
+        qty = max(1, min(9, int(f.get("qty", "1") or 1)))
+        sid, sess, fresh = session_of(request)
+        p = BY_ID.get(pid)
+        if p:
+            sess["cart"][pid] = min(9, sess["cart"].get(pid, 0) + qty)
+            log(f"cart add: {p['name']} x{qty} (session {sid[:6]})")
+        r = RedirectResponse("/cart", status_code=303)
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.post("/cart/remove")
+async def cart_remove(request: Request):
+    t0 = enter()
+    try:
+        f = await form_body(request)
+        pid = int(f.get("pid", "0"))
+        sid, sess, fresh = session_of(request)
+        sess["cart"].pop(pid, None)
+        r = RedirectResponse("/cart", status_code=303)
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.post("/checkout")
+async def checkout_submit(request: Request):
+    t0 = enter()
+    try:
+        f = await form_body(request)
+        sid, sess, fresh = session_of(request)
+        lines = cart_lines(sess)
+        if not lines:
+            return RedirectResponse("/cart", status_code=303)
+        sub = cart_total(lines)
+        ship = 0 if sub >= 1499 else 79
+        oid = "SE-" + uuid.uuid4().hex[:6].upper()
+        with orders_lock:
+            orders[oid] = {
+                "id": oid,
+                "name": f.get("name", "Guest"),
+                "email": f.get("email", ""),
+                "address": f.get("address", ""),
+                "items": [(l["p"]["name"], l["qty"], l["total"]) for l in lines],
+                "total": sub + ship,
+                "at": time.strftime("%d %b %Y, %H:%M"),
+            }
+        sess["cart"].clear()
+        log(f"order placed: {oid} total={sub + ship}")
+        r = RedirectResponse(f"/order/{oid}", status_code=303)
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+@app.get("/order/{oid}", response_class=HTMLResponse)
+def order(oid: str, request: Request):
+    t0 = enter()
+    sid, sess, fresh = session_of(request)
+    try:
+        with orders_lock:
+            o = orders.get(oid)
+        if not o:
+            raise HTTPException(status_code=404, detail="order not found")
+        rows = "".join(
+            f'<div class="row"><span>{n} × {q}</span><span>{money(t)}</span></div>'
+            for n, q, t in o["items"]
+        )
+        body = f"""<div class="wrap"><div class="done">
+  <div class="tick">✓</div>
+  <h1>Order confirmed</h1>
+  <p>Thanks {o['name']}. We emailed a receipt to {o['email']}.<br>
+     Delivery in 3–5 working days.</p>
+  <div class="orderbox">
+    <div class="row"><span>Order</span><b>{o['id']}</b></div>
+    <div class="row"><span>Placed</span><span>{o['at']}</span></div>
+    {rows}
+    <div class="row tot"><span>Total paid</span><span>{money(o['total'])}</span></div>
+  </div>
+  <a class="chip" href="/">Continue shopping</a>
+</div></div>"""
+        r = HTMLResponse(page("Order " + oid, body, cart_count(sess)))
+    finally:
+        leave(t0)
+    if fresh:
+        r.set_cookie("sid", sid, httponly=True, samesite="lax", max_age=86400)
+    return r
+
+
+# --------------------------------------------------------------------------- #
+# ops surface — this is what Sentinel watches
+# --------------------------------------------------------------------------- #
 @app.get("/health")
 def health():
     p = mem_pct()
@@ -122,23 +762,21 @@ def health():
 
 
 @app.get("/api/products")
-def products():
-    t0 = time.perf_counter()
-    state["requests"] += 1
+def api_products():
+    t0 = enter()
     try:
-        time.sleep(degradation_delay() + random.uniform(0, 0.05))
         items = [
-            {"id": 1, "name": "Aero Kettle", "price": 2499},
-            {"id": 2, "name": "Loop Chair", "price": 8999},
-            {"id": 3, "name": "Nimbus Lamp", "price": 3299},
-            {"id": 4, "name": "Field Notebook", "price": 499},
+            {"id": p["id"], "name": p["name"], "price": p["price"],
+             "category": p["cat"], "stock": p["stock"], "rating": p["rating"]}
+            for p in CATALOG
         ]
-        return {"items": items, "served_in_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        return {"items": items, "count": len(items),
+                "served_in_ms": round((time.perf_counter() - t0) * 1000, 1)}
     except Exception:
         state["errors"] += 1
         raise
     finally:
-        state["latencies"].append((time.perf_counter() - t0) * 1000)
+        leave(t0)
 
 
 @app.get("/metrics")
@@ -159,6 +797,7 @@ def metrics():
         "uptime_s": round(time.time() - started, 1),
         "leak_active": state["leak"],
         "mem_limit_mb": MEM_LIMIT_MB,
+        "orders": len(orders),
     }
 
 
