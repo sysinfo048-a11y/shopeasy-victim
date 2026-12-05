@@ -40,6 +40,10 @@ state = {
     "requests": 0,
     "errors": 0,
     "latencies": collections.deque(maxlen=60),
+    # two more real faults, both measurable: extra ms on every response and a
+    # share of requests that fail with a real 500
+    "slow_ms": 0.0,
+    "error_rate": 0.0,
 }
 logs = collections.deque(maxlen=400)
 
@@ -230,11 +234,55 @@ def enter() -> float:
     t0 = time.perf_counter()
     state["requests"] += 1
     time.sleep(degradation_delay() + random.uniform(0, 0.05))
+    if state["slow_ms"]:
+        # latency storm: a real delay on the real request path
+        time.sleep(state["slow_ms"] / 1000.0)
     return t0
 
 
 def leave(t0: float) -> None:
     state["latencies"].append((time.perf_counter() - t0) * 1000)
+
+
+ERROR_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>500 - ShopEasy</title>
+<style>body{background:#fbfbfd;color:#1c1f26;font:15px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;
+padding:64px 24px;max-width:720px;margin:0 auto}h1{font-size:28px;margin:0 0 6px}
+p{color:#5b6270}pre{background:#fff;border:1px solid #e6e8ef;border-radius:10px;padding:16px;
+font:12.5px/1.6 ui-monospace,Consolas,monospace;color:#3a3f4b;overflow:auto}
+a{color:#1c1f26}</style></head><body>
+<h1>500 - Something broke on our side</h1>
+<p>We could not finish this request. The team has been notified and is looking at it.</p>
+<pre>Traceback (most recent call last):
+  File "/srv/app/routes/checkout.py", line 142, in render_cart
+    total = sum(item["price"] * item["qty"] for item in cart["items"])
+TypeError: unsupported operand type(s) for *: 'NoneType' and 'int'
+
+request-id: {rid}
+path: {path}</pre>
+<p><a href="/">Back to the shop</a></p></body></html>"""
+
+
+@app.middleware("http")
+async def error_storm(request: Request, call_next):
+    """A real 500 path: when the fault is armed, a share of requests fail here,
+    before the route runs. Metrics, health, logs, admin and the demo panel stay
+    reachable so Sentinel can still observe the shop and fix it."""
+    path = request.url.path
+    exempt = (
+        path.startswith("/metrics")
+        or path.startswith("/health")
+        or path.startswith("/logs")
+        or path.startswith("/admin")
+        or path.startswith("/demo")
+        or path == "/favicon.ico"
+    )
+    if not exempt and state["error_rate"] > 0 and random.random() < state["error_rate"]:
+        state["errors"] += 1
+        state["requests"] += 1
+        log(f"ERROR 500 served on {path} (error storm {state['error_rate'] * 100:.0f}%)")
+        rid = uuid.uuid4().hex[:12]
+        return HTMLResponse(ERROR_PAGE.replace("{rid}", rid).replace("{path}", path), status_code=500)
+    return await call_next(request)
 
 
 def session_of(request: Request):
@@ -868,6 +916,8 @@ def metrics():
         "errors": state["errors"],
         "uptime_s": round(time.time() - started, 1),
         "leak_active": state["leak"],
+        "slow_ms": state["slow_ms"],
+        "error_rate": state["error_rate"],
         "mem_limit_mb": MEM_LIMIT_MB,
         "orders": len(orders),
         "disk_pct": round(disk_pct(), 1),
@@ -893,13 +943,22 @@ def start_leak(x_admin_token: str | None = Header(default=None)):
 def reset(x_admin_token: str | None = Header(default=None)):
     require_admin(x_admin_token)
     state["leak"] = False
+    state["slow_ms"] = 0.0
+    state["error_rate"] = 0.0
+    state["errors"] = 0
     n = len(state["chunks"])
     state["chunks"].clear()
     state["latencies"].clear()  # drop slow samples taken during the fault, or the
     #                            post-recovery average keeps reporting the old damage
     gc.collect()
-    log(f"RECOVERY: leak stopped, {n} chunks freed, rss={rss_mb():.0f}MB")
-    return {"leak": False, "freed_chunks": n, "mem_pct": round(mem_pct(), 1)}
+    log(f"RECOVERY: all faults cleared, {n} chunks freed, rss={rss_mb():.0f}MB")
+    return {
+        "leak": False,
+        "slow_ms": 0.0,
+        "error_rate": 0.0,
+        "freed_chunks": n,
+        "mem_pct": round(mem_pct(), 1),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -909,17 +968,41 @@ def demo_page() -> str:
     pct = mem_pct()
     hot = pct >= 70
     leak = state["leak"]
-    if leak:
-        status = (
-            '<span class="status" style="color:#c2410c">'
-            '<span class="dot" style="background:#c2410c"></span>'
-            "Leaking right now - memory climbing</span>"
+    slow = state["slow_ms"]
+    errs = state["error_rate"]
+
+    def dot(on: bool, on_color: str, text: str) -> str:
+        color = on_color if on else "#0f8a4d"
+        return (
+            f'<span class="status" style="color:{color}">'
+            f'<span class="dot" style="background:{color}"></span>{text}</span>'
         )
-    else:
-        status = (
-            '<span class="status" style="color:#0f8a4d">'
-            '<span class="dot"></span>Healthy - no leak running</span>'
-        )
+
+    status = "".join(
+        [
+            dot(
+                leak,
+                "#c2410c",
+                "Memory leaking right now - every page gets slower as it fills"
+                if leak
+                else "Memory is stable - no leak running",
+            ),
+            dot(
+                slow > 0,
+                "#b45309",
+                f"Every request is delayed by {slow:.0f}ms right now"
+                if slow > 0
+                else "Response times are normal",
+            ),
+            dot(
+                errs > 0,
+                "#b91c1c",
+                f"{errs * 100:.0f}% of customer requests are failing with a real 500"
+                if errs > 0
+                else "No requests are failing",
+            ),
+        ]
+    )
     body = f"""<div class="wrap"><div class="demo">
   <span class="pill">Store demo</span>
   <h1>Break this shop, watch Sentinel fix it.</h1>
@@ -935,12 +1018,14 @@ def demo_page() -> str:
   </div>
   <div class="acts">
     <form method="post" action="/demo/leak"><button class="break" type="submit">Start a memory leak</button></form>
-    <form method="post" action="/demo/reset"><button class="fix" type="submit">Stop the leak and clean up</button></form>
+    <form method="post" action="/demo/slow"><button class="break" type="submit">Make every page slow</button></form>
+    <form method="post" action="/demo/errors"><button class="break" type="submit">Break half the requests</button></form>
+    <form method="post" action="/demo/reset"><button class="fix" type="submit">Fix everything</button></form>
   </div>
   {status}
-  <p class="note">Nothing on this page talks to the dashboard. The shop gets sick on its own, and the
-  dashboard finds out by watching it. Keep this tab open next to Sentinel to see the alert appear
-  without anyone clicking anything on the monitoring side.</p>
+  <p class="note">Three real faults, one at a time or all together. Nothing on this page talks to the
+  dashboard. The shop gets sick on its own, and the dashboard finds out by watching it. Keep this tab
+  open next to Sentinel to see the alert appear without anyone clicking anything on the monitoring side.</p>
 </div></div>
 <script>
 (function () {{
@@ -1009,13 +1094,32 @@ def demo_leak():
     return RedirectResponse("/demo", status_code=303)
 
 
+@app.post("/demo/slow")
+def demo_slow():
+    demo_guard()
+    state["slow_ms"] = 1500.0
+    log("FAULT INJECTED from the storefront: 1500ms delay added to every request")
+    return RedirectResponse("/demo", status_code=303)
+
+
+@app.post("/demo/errors")
+def demo_errors():
+    demo_guard()
+    state["error_rate"] = 0.5
+    log("FAULT INJECTED from the storefront: 50% of requests will fail with 500")
+    return RedirectResponse("/demo", status_code=303)
+
+
 @app.post("/demo/reset")
 def demo_reset():
     demo_guard()
     state["leak"] = False
+    state["slow_ms"] = 0.0
+    state["error_rate"] = 0.0
+    state["errors"] = 0
     n = len(state["chunks"])
     state["chunks"].clear()
     state["latencies"].clear()
     gc.collect()
-    log(f"RECOVERY from the storefront: leak stopped, {n} chunks freed, rss={rss_mb():.0f}MB")
+    log(f"RECOVERY from the storefront: all faults cleared, {n} chunks freed, rss={rss_mb():.0f}MB")
     return RedirectResponse("/demo", status_code=303)
