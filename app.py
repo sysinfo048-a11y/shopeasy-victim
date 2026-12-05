@@ -31,7 +31,11 @@ from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="ShopEasy")
 
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "demo-token")
+# A blank ADMIN_TOKEN (the common case when the deploy form is left empty on
+# Render, where `sync: false` prompts and accepts an empty string) must not
+# strand the dashboard with a 403 on /admin/reset. Empty or whitespace-only
+# falls back to the demo token so the reset always has something to match.
+ADMIN_TOKEN = (os.getenv("ADMIN_TOKEN") or "").strip() or "demo-token"
 MEM_LIMIT_MB = float(os.getenv("MEM_LIMIT_MB", "512"))
 LEAK_RATE_MB = float(os.getenv("LEAK_RATE_MB", "1"))
 LEAK_INTERVAL_S = 0.5
@@ -402,7 +406,7 @@ log("ShopEasy started")
 
 
 def require_admin(token: str | None) -> None:
-    if token != ADMIN_TOKEN:
+    if (token or "").strip() != ADMIN_TOKEN:
         raise HTTPException(status_code=403, detail="bad admin token")
 
 
