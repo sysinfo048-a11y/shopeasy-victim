@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: shopeasy-victim
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: MEM_LIMIT_MB
+        value: "512"
+      - key: LEAK_RATE_MB
+        value: "2"
+      - key: DEMO_TRAFFIC
+        value: "1"
